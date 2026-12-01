@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Музыка эфира</title><link rel="stylesheet" href="style.css"></head><body>
+<header><h1>Музыка эфира</h1><span id="connection">Локальный режим</span></header>
+<main><section><h2>Сейчас играет</h2><strong id="now">Очередь свободна</strong>
+<div class="controls"><button id="play">Запустить эфир</button><button id="pause">Пауза</button><button id="skip">Пропустить</button><button id="banNow">Заблокировать песню</button></div>
+<label>Громкость <input id="volume" type="range" min="0" max="100" value="60"></label>
+<label>Фоновый плейлист <select id="playlist"></select></label></section>
+<section><h2>Заказы зрителей</h2><ol id="orders"></ol>
+<form id="testForm"><label>Проверить заказ <input id="sample" placeholder="Исполнитель — Название или ссылка" required></label><button>Проверить без баллов</button></form>
+<p id="message" role="status"></p></section>
+<section><h2>Каталог и плейлисты</h2><ul id="tracks"></ul>
+<details><summary>Добавить песню</summary><form id="trackForm">
+<label>Исполнитель <input id="artist" required></label><label>Название <input id="title" required></label>
+<label>Плейлист <input id="group" required value="Основной"></label>
+<label>Аудиофайл для эфира <input id="audioUrl" type="url" required placeholder="https://…/song.mp3"></label>
+<label>Ссылки на эту запись в Яндекс Музыке и VK (по одной в строке)<textarea id="links" rows="2"></textarea></label>
+<button>Добавить в каталог</button><output id="trackResult"></output></form></details></section>
+<section><h2>Подключение Twitch</h2><p>Зарегистрируйте этот адрес возврата в приложении Twitch: <code id="redirect"></code></p>
+<form id="loginForm"><label>Client ID <input id="client" required></label><button>Войти через Twitch</button></form>
+<label>Стоимость награды <input id="cost" type="number" min="1" max="1000000000" value="500"></label><button id="reward">Подключить награду</button><p id="network" role="status"></p></section>
+<section><h2>История заказов</h2><ul id="history"></ul></section></main>
+<script type="module" src="panel.mjs"></script></body></html>
