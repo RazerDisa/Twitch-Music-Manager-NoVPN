@@ -1,10 +1,10 @@
-import { receive, resolveOrder, trackKey } from './orders.mjs';
+import { knownOrder, newOrder, parseRequest, selectTrack, skipDecision, trackKey } from './orders.mjs';
 
 const $ = id => document.getElementById(id);
 const storage = 'music-catalog-panel-v1';
 const redirect = location.origin + location.pathname;
 const empty = () => ({tracks: [], orders: [], history: [], playlist: '', cursor: 0, volume: 60});
-const prompt = 'Ссылка на песню из каталога эфира в Яндекс Музыке или VK, либо Исполнитель — Название. Для заказа нужны оба поля. Ошибка или пропуск — возврат баллов.';
+const prompt = 'Яндекс Музыка и VK: ссылка на трек или Исполнитель — Название. Ошибочный заказ возвращается. При пропуске играющей песни баллы за неё сохраняют статус потраченных.';
 const rewardName = 'Музыка эфира · заказать песню';
 let state, session, running = false, current, busy = false;
 const failed = new Set();
@@ -27,13 +27,13 @@ function list(id, items, describe, control) {
 const label = t => t.artist + ' — ' + t.title;
 const trackOf = o => state.tracks.find(t => t.id === o.track);
 function render() {
-  const groups = [...new Set(state.tracks.map(t => t.group))];
+  const groups = [...new Set(state.tracks.filter(t => t.group).map(t => t.group))];
   $('playlist').replaceChildren(new Option('Только заказы',''), ...groups.map(s => new Option(s,s)));
   $('playlist').value = state.playlist;
   $('volume').value = state.volume;
   show('now', current ? label(current.track) + ' · ' + (current.order?.viewer || current.track.group) : 'Очередь свободна');
   $('skip').disabled = $('banNow').disabled = !current;
-  list('tracks',state.tracks,t => label(t) + ' · ' + t.group, (row,t) => {
+  list('tracks',state.tracks,t => label(t) + ' · ' + (t.group || 'Найдена на площадке'), (row,t) => {
     const button = document.createElement('button');
     button.textContent = t.blocked ? 'Разблокировать' : 'Заблокировать';
     button.onclick = () => block(t);
@@ -47,7 +47,7 @@ function block(track) {
   track.blocked = !track.blocked;
   if (track.blocked) {
     for (const o of state.orders.filter(o => o.track === track.id && o.status === 'queued')) {
-      o.status = 'CANCELED'; o.reason = 'Песня заблокирована';
+      o.status = current?.order === o && current.startedAt ? 'FULFILLED' : 'CANCELED'; o.reason = 'Песня заблокирована';
     }
     if (current?.track === track) stopAudio();
   }
@@ -57,7 +57,7 @@ function stopAudio() {
   if (!current) return;
   const { audio } = current;
   current = null;
-  audio.onended = audio.onerror = audio.onloadedmetadata = null;
+  audio.onplaying = audio.onended = audio.onerror = audio.onloadedmetadata = null;
   audio.pause(); audio.removeAttribute('src'); audio.load();
 }
 function finish(status, reason='') {
@@ -69,7 +69,7 @@ function finish(status, reason='') {
 function advance() {
   if (!running || current) return;
   const order = state.orders.find(o => o.status === 'queued');
-  const playlist = state.tracks.filter(t => t.group === state.playlist && !t.blocked && !failed.has(t.id));
+  const playlist = state.tracks.filter(t => state.playlist && t.group === state.playlist && !t.blocked && !failed.has(t.id));
   const track = order ? trackOf(order) : playlist.length ? playlist[state.cursor % playlist.length] : null;
   if (!track) return;
   if (!order) state.cursor++;
@@ -81,6 +81,7 @@ function advance() {
     show('message',reason); finish('CANCELED', reason);
   };
   audio.volume = state.volume / 100;
+  audio.onplaying = () => { if (current?.audio === audio) { current.startedAt ??= Date.now(); current.skipSince ??= Date.now(); } };
   audio.onended = () => { if (current?.audio === audio) finish('FULFILLED'); };
   audio.onerror = () => cancel('Аудиофайл недоступен');
   audio.onloadedmetadata = () => {
@@ -124,20 +125,71 @@ async function settle(order) {
   state.history.unshift(order); state.history.length = Math.min(state.history.length, 200);
   save();
 }
+const platformName = {ya:'Яндекс Музыка',vk:'VK Музыка'};
+async function lookup(input) {
+  const request = parseRequest(input);
+  let tracks = [], unavailable = [];
+  try {
+    if (!session) throw Error('Требуется вход в Twitch');
+    if (location.hostname.endsWith('.github.io')) throw Error('Для поиска откройте панель на сервере приложения');
+    const url = new URL('/api/music-search',location.origin);
+    url.searchParams.set('input',request.value);
+    const res = await fetch(url,{headers:{Authorization:'Bearer '+session.token},signal:AbortSignal.timeout(16000)});
+    if (!res.ok) throw Error('Сервер поиска: HTTP '+res.status);
+    const data = await res.json();
+    tracks = data.tracks;
+    unavailable = data.unavailable.map(key=>platformName[key]);
+  } catch (error) { unavailable = [error.message]; }
+  const track = selectTrack(request,state.tracks,tracks,unavailable);
+  if (!track.audio) throw Error('Найдена песня «'+label(track)+'», но нет доступного аудио для эфира.');
+  return {track,unavailable};
+}
+async function receiveSong(event) {
+  if (knownOrder(state,event.id)) return;
+  const order = newOrder(event);
+  try {
+    const {track} = await lookup(event.user_input);
+    const existing = state.tracks.find(t=>t.id===track.id || t.keys.some(k=>track.keys.includes(k)));
+    if (existing?.blocked) throw Error('Стример заблокировал песню.');
+    if (existing) {
+      existing.keys = [...new Set([...existing.keys,...track.keys])];
+      if (existing.remote) existing.audio = track.audio;
+      order.track = existing.id;
+    } else {
+      track.id = crypto.randomUUID(); track.remote = true;
+      state.tracks.push(track); order.track = track.id;
+    }
+  } catch (error) { order.status = 'CANCELED'; order.reason = error.message; }
+  state.orders.push(order); save();
+}
+function receiveSkip(event) {
+  if (knownOrder(state,event.id)) return;
+  const order = newOrder(event);
+  const applied = running && current && skipDecision(event,current.skipSince);
+  order.input = 'Пропуск песни'; order.status = applied ? 'FULFILLED' : 'CANCELED';
+  order.reason = applied ? label(current.track) : 'В момент заказа эта песня не играла';
+  state.orders.push(order);
+  if (applied) finish('FULFILLED','Пропущено по заказу '+event.user_name);
+  else save();
+}
+async function pollReward(reward, receive) {
+  if (!reward) return;
+  let after;
+  do {
+    const params = {broadcaster_id:state.owner,reward_id:reward,status:'UNFULFILLED',first:50,sort:'OLDEST'};
+    if (after) params.after = after;
+    const page = await helix('/redemptions',params);
+    for (const event of page.data) await receive(event);
+    after = page.pagination?.cursor;
+  } while (after);
+}
 async function sync() {
-  if (busy || !session || !state.reward || session.owner !== state.owner) return;
+  if (busy || !session || !(state.reward || state.skipReward) || session.owner !== state.owner) return;
   busy = true;
   try {
-    let after;
-    do {
-      const params = {broadcaster_id:state.owner,reward_id:state.reward,status:'UNFULFILLED',first:50,sort:'OLDEST'};
-      if (after) params.after = after;
-      const page = await helix('/redemptions',params);
-      for (const event of page.data) receive(state,event);
-      save();
-      after = page.pagination?.cursor;
-    } while (after);
     let issue = '';
+    const results = await Promise.allSettled([pollReward(state.skipReward,receiveSkip),pollReward(state.reward,receiveSong)]);
+    for (const result of results) if (result.status === 'rejected') issue = result.reason.message;
     for (const order of [...state.orders]) {
       if (order.status === 'queued' || order.owner !== session.owner) continue;
       try { await settle(order); } catch (error) {
@@ -146,8 +198,7 @@ async function sync() {
       }
     }
     show('network',issue || 'Приём заказов активен');
-  } catch (error) { show('network',error.message + ' · очередь сохранена'); }
-  finally { busy = false; render(); advance(); }
+  } finally { busy = false; render(); advance(); }
 }
 async function login() {
   const client = $('client').value.trim(), nonce = crypto.randomUUID();
@@ -171,20 +222,29 @@ async function restoreLogin() {
   if (info.client_id !== $('client').value || !info.scopes?.includes('channel:manage:redemptions')) throw Error('Проверьте Client ID и повторите вход.');
   if (state.owner && (state.owner !== info.user_id || state.client !== info.client_id)) throw Error('Для этой панели нужен исходный канал и Client ID награды.');
   session = {token,client:info.client_id,owner:info.user_id};
-  show('connection','Twitch · ' + info.login); await sync();
+  show('connection','Twitch · ' + info.login);
+  if (state.reward && state.promptVersion !== 2) {
+    await helix('',{broadcaster_id:state.owner,id:state.reward},'PATCH',{prompt});
+    state.promptVersion = 2; save();
+  }
+  await sync();
 }
-async function connectReward() {
+async function connectReward(skip=false) {
+  const field = skip ? 'skipReward' : 'reward';
+  const costField = skip ? 'skipCost' : 'cost';
+  const title = skip ? 'Музыка эфира · пропустить песню' : rewardName;
   if (!session) throw Error('Сначала войдите через Twitch.');
-  const cost = Number($('cost').value);
+  const cost = Number($(costField).value);
   if (!Number.isInteger(cost) || cost < 1 || cost > 1e9) throw Error('Проверьте стоимость награды.');
   const params = {broadcaster_id:session.owner};
   const owned = await helix('',{...params,only_manageable_rewards:true});
-  const existing = owned.data.find(r => state.reward ? r.id === state.reward : r.title === rewardName);
-  if (state.reward && !existing) throw Error('Сохранённая награда недоступна этому приложению.');
-  const config = {cost,prompt,is_user_input_required:true,should_redemptions_skip_request_queue:false};
+  const existing = owned.data.find(r => state[field] ? r.id === state[field] : r.title === title);
+  if (state[field] && !existing) throw Error('Сохранённая награда недоступна этому приложению.');
+  const config = {cost,prompt:skip ? 'Пропустить текущую песню. Если пропуск уже невозможен, баллы за этот скип вернутся.' : prompt,is_user_input_required:!skip,should_redemptions_skip_request_queue:false};
   const result = existing ? await helix('',{...params,id:existing.id},'PATCH',config)
-    : await helix('',params,'POST',{...config,title:rewardName});
-  state.owner = session.owner; state.client = session.client; state.reward = result.data[0].id; state.cost = cost;
+    : await helix('',params,'POST',{...config,title});
+  state.owner = session.owner; state.client = session.client; state[field] = result.data[0].id; state[costField] = cost;
+  if (!skip) state.promptVersion = 2;
   save(); await sync();
 }
 async function init() {
@@ -192,7 +252,9 @@ async function init() {
   show('redirect',redirect);
   $('client').value = sessionStorage.getItem('catalog-client') || state.client || '';
   $('cost').value = state.cost || 500;
-  action('loginForm',login,'network'); action('reward',connectReward,'network');
+  action('loginForm',login,'network'); action('reward',()=>connectReward(),'network');
+  $('skipCost').value = state.skipCost || 500;
+  action('skipReward',()=>connectReward(true),'network');
   action('trackForm',() => {
     const artist = $('artist').value.trim(), title = $('title').value.trim(), group = $('group').value.trim();
     const url = new URL($('audioUrl').value);
@@ -203,14 +265,17 @@ async function init() {
     state.tracks.push({id:crypto.randomUUID(),artist,title,group,audio:url.href,keys,blocked:false});
     save(); $('trackForm').reset(); show('trackResult','Песня добавлена'); render(); advance();
   },'trackResult');
-  action('testForm',() => show('message','Заказ проходит: ' + label(resolveOrder($('sample').value,state.tracks))));
+  action('testForm',async () => {
+    const {track,unavailable} = await lookup($('sample').value);
+    show('message','Заказ проходит: '+label(track)+(unavailable.length ? ' · недоступно: '+unavailable.join(', ') : ''));
+  });
   action('play',async () => {
     running = true; failed.clear();
     if (current) { try { await current.audio.play(); } catch (error) { running = false; throw error; } }
     else advance();
   });
-  action('pause',() => { running = false; current?.audio.pause(); });
-  action('skip',() => finish('CANCELED','Пропущено стримером'));
+  action('pause',() => { running = false; if (current) { current.skipSince = null; current.audio.pause(); } });
+  action('skip',() => finish('FULFILLED','Пропущено стримером'));
   action('banNow',() => { if (current) block(current.track); });
   $('volume').oninput = () => { state.volume = Number($('volume').value); if (current) current.audio.volume = state.volume / 100; save(); };
   $('playlist').onchange = () => { state.playlist = $('playlist').value; state.cursor = 0; failed.clear(); if (current && !current.order) stopAudio(); save(); render(); advance(); };

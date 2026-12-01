@@ -20,30 +20,59 @@ export function trackKey(value) {
 
 const normalize = text => text.normalize('NFKC').trim().replace(/\s+/gu, ' ').toLocaleLowerCase('ru');
 
-export function resolveOrder(input, tracks) {
-  const value = input.trim();
-  let matches;
+const pair = text => normalize(text).replace(/ [–—-] /gu, ' — ');
+export const samePair = (value,t) => pair(value) === pair(t.artist + ' — ' + t.title);
+export function parseRequest(input) {
+  const value = typeof input === 'string' ? input.trim() : '';
+  if (value.length > 500) throw Error('Заказ слишком длинный.');
   if (/^(?:\w+:|www\.)|:\/\//i.test(value)) {
     const key = trackKey(value);
     if (!key) throw Error('Нужна ссылка на отдельную песню Яндекс Музыки или VK.');
-    matches = tracks.filter(t => t.keys.includes(key));
-  } else {
-    // Match the whole pair, including artist or song names containing a spaced dash.
-    const pair = normalize(value).replace(/ [–—-] /gu, ' — ');
-    matches = tracks.filter(t => normalize(t.artist + ' — ' + t.title).replace(/ [–—-] /gu, ' — ') === pair);
-    if (!pair.includes(' — ')) throw Error('Введите исполнителя и название через тире.');
+    return {value,key};
   }
-  if (!matches.length) throw Error('Песня не найдена в каталоге эфира.');
-  if (matches.length !== 1) throw Error('Найдено несколько версий. Пришлите ссылку на нужную.');
-  if (matches[0].blocked) throw Error('Стример заблокировал песню.');
-  return matches[0];
+  const name = pair(value);
+  if (!/^.+ — .+$/u.test(name)) throw Error('Введите исполнителя и название через тире.');
+  return {value,query:name.replaceAll(' — ',' ')};
 }
-
-export function receive(state, event) {
-  if (state.orders.some(o => o.id === event.id) || state.history.some(o => o.id === event.id)) return;
-  const order = { id: event.id, reward: event.reward.id, owner: event.broadcaster_id,
-    viewer: event.user_name, input: event.user_input, status: 'queued' };
-  try { order.track = resolveOrder(order.input, state.tracks).id; }
-  catch (error) { order.status = 'CANCELED'; order.reason = error.message; }
-  state.orders.push(order);
+function matches(request,t) {
+  return request.key ? t.keys.includes(request.key) : samePair(request.value,t);
+}
+function aliases(a,b) {
+  if (a.keys.some(k=>b.keys.includes(k))) return true;
+  if (a.isrc && b.isrc) return a.isrc.toUpperCase() === b.isrc.toUpperCase();
+  // Only fold cross-platform copies with the same full title and playing time.
+  return a.keys.length && b.keys.length && a.keys.every(k=>b.keys.every(x=>x.slice(0,2)!==k.slice(0,2)))
+    && samePair(a.artist+' — '+a.title,b) && a.duration && b.duration && Math.abs(a.duration-b.duration)<=1;
+}
+export function selectTrack(request, stored, remote = [], unavailable = []) {
+  const options = stored.filter(t=>matches(request,t));
+  const groups = options.map(t=>({...t,keys:[...t.keys]}));
+  for (const row of remote.filter(t=>matches(request,t))) {
+    const identities = stored.filter(t=>aliases(t,row));
+    if (identities.some(t=>t.blocked)) throw Error('Стример заблокировал песню.');
+    let group = groups.find(t=>aliases(t,row));
+    if (!group) {
+      const known = identities[0];
+      group = {...row,...known,keys:[...new Set([...(known?.keys || []),...row.keys])]};
+      groups.push(group);
+    } else group.keys = [...new Set([...group.keys,...row.keys])];
+    group.duration ||= row.duration;
+    group.isrc ||= row.isrc;
+    if (row.audio && (!group.audio || group.remote)) group.audio = row.audio;
+  }
+  if (groups.some(t=>t.blocked)) throw Error('Стример заблокировал песню.');
+  if (!groups.length) {
+    if (unavailable.length) throw Error('Поиск недоступен: ' + unavailable.join(', '));
+    throw Error('Песня не найдена.');
+  }
+  if (groups.length !== 1) throw Error('Найдено несколько версий. Пришлите ссылку на нужную.');
+  return groups[0];
+}
+export const knownOrder = (state,id) => [...state.orders,...state.history].some(o=>o.id===id);
+export function newOrder(event) {
+  return {id:event.id,reward:event.reward.id,owner:event.broadcaster_id,viewer:event.user_name,input:event.user_input,status:'queued'};
+}
+export function skipDecision(event,startedAt,now=Date.now()) {
+  const redeemed = Date.parse(event.redeemed_at);
+  return Number.isFinite(startedAt) && redeemed >= startedAt && redeemed <= now;
 }
